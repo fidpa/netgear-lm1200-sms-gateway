@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.6] - 2026-12-19: A fresh install no longer pulls in a vulnerable aiohttp
+
+A dependency scan on 2026-12-19 flagged the declared floor `aiohttp>=3.9.0` as
+allowing releases with published security advisories, the worst rated CVSS 9.1.
+`aiohttp` is the only runtime dependency and handles every request to the
+modem, so the floor is the version a fresh install resolves to. No source file
+changed.
+
+### Security
+
+- **`requirements.txt` now requires `aiohttp>=3.14.4`** (was `>=3.9.0`)
+  - `aiohttp` 3.14.4 declares `Requires-Python >=3.10`, the same minimum the project already documents, so no supported interpreter is dropped
+  - Checked on Python 3.12 with `shellcheck`, `ruff`, `bash -n`, `py_compile` and `python src/netgear_sms_poller.py --help` (warnings as errors). The project has no test suite, and no run against a real modem took place for this release
+
+### Migration Notes
+
+- **Existing installations keep their old `aiohttp` until it is upgraded.** Updating the repository does not change the installed package. In the virtual environment the gateway uses, run `pip install -U -r requirements.txt`, then restart the polling service or wait for the next timer run
+- To confirm the result, `pip show aiohttp` must report 3.14.4 or newer
+- The old floor can be restored by reverting the one line in `requirements.txt`, but that re-opens the advisories
+
 ## [1.3.5] - 2026-08-30: The documentation says what the code does
 
 A pass over the four public documents measured every claim against the source.
