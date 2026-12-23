@@ -54,12 +54,15 @@ source venv/bin/activate
 pip install -r requirements.txt
 
 # Install development dependencies (optional)
-pip install pytest pytest-asyncio mypy black ruff
+pip install pytest cryptography mypy black ruff
 ```
 
 ### Testing
 
 ```bash
+# Automated tests (need jq and curl, no modem, no Telegram account)
+pytest
+
 # Manual test (requires modem access)
 python3 src/netgear_sms_poller.py --config config/config.example.env
 

@@ -106,10 +106,13 @@ send_telegram_alert() {
     local telegram_prefix="${TELEGRAM_PREFIX:-[SMS Gateway]}"
     local full_message="${telegram_prefix} ${message}"
 
-    if curl -s -X POST "$telegram_url" \
-        -d "chat_id=${TELEGRAM_CHAT_ID}" \
-        -d "text=${full_message}" \
-        -d "parse_mode=HTML" >/dev/null 2>&1; then
+    # The SMS sender controls this text. --data-urlencode keeps it a single form
+    # field; sent raw, "&chat_id=..." would add a field of the sender's choice.
+    # It goes through stdin, because every local user can read process arguments.
+    # No parse_mode: Telegram would treat the text as markup and refuse a stray "<".
+    if printf '%s' "$full_message" | curl -s -X POST "$telegram_url" \
+        --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+        --data-urlencode "text@-" >/dev/null 2>&1; then
 
         # Update rate limit timestamp
         echo "$(date +%s)" > "$rate_limit_file"
@@ -315,13 +318,18 @@ main() {
             if [[ "$sms_content" == ENC:* ]]; then
                 log_info "Decrypting SMS content"
                 local decrypted
-                if ! decrypted=$("$PYTHON_VENV" -c "
-import sys; sys.path.insert(0, '$(dirname "$PYTHON_SCRIPT")')
+                # The SMS sender controls this text: it must never become part of
+                # the Python source. Like above, it goes through stdin.
+                # The poller logs to stdout. Only the decrypted text may end up
+                # in $decrypted, so everything else is sent to stderr.
+                if ! decrypted=$(printf '%s' "$sms_content" | "$PYTHON_VENV" -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+out, sys.stdout = sys.stdout, sys.stderr
 from netgear_sms_poller import decrypt_sms_content, get_encryption_key
-key = get_encryption_key()
-print(decrypt_sms_content('$sms_content', key))
-" 2>&1); then
-                    log_error "Failed to decrypt SMS content: $decrypted"
+out.buffer.write(decrypt_sms_content(sys.stdin.buffer.read().decode(), get_encryption_key()).encode())
+' "$SCRIPT_DIR"); then
+                    log_error "Failed to decrypt SMS content"
                     return 1
                 fi
                 sms_content="$decrypted"

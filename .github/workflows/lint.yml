@@ -38,6 +38,30 @@ jobs:
           pip install ruff==0.16.0
           ruff check .
 
+  tests:
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The documented minimum and the version the project is developed on.
+        python-version: ['3.10', '3.12']
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run tests
+        run: |
+          # cryptography is optional at runtime; without it the encryption
+          # tests would be skipped. jq and curl are part of the runner image.
+          pip install -r requirements.txt cryptography pytest==9.2.0
+          pytest
+
   syntax-check:
     name: Syntax Validation
     runs-on: ubuntu-latest

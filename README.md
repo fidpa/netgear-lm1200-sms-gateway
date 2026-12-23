@@ -306,8 +306,8 @@ Not recommended for:
 
 ## 🤝 Contributing
 
-[CONTRIBUTING.md](CONTRIBUTING.md) has the lint setup (`ruff` and `shellcheck`,
-both run in CI) and the commit conventions.
+[CONTRIBUTING.md](CONTRIBUTING.md) has the test and lint setup (`pytest`, `ruff` and
+`shellcheck`, all run in CI) and the commit conventions.
 
 ## 📜 License
 

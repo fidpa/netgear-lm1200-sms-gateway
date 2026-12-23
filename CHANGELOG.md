@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.7] - 2026-12-24: An incoming SMS can no longer run code on the gateway host
+
+Anyone who knew the phone number of the SIM card could run Python code on the
+gateway host by sending one SMS. A second flaw let a sender add form fields to
+the Telegram request. Both sat in `src/netgear_sms_wrapper.sh`, which built
+program code and form data by pasting the message text into them. The first
+affects v1.2.1 to v1.3.6, the second every version up to v1.3.6. **Update every
+installation.**
+
+### Security
+
+- **An SMS that begins with `ENC:` is no longer executed.** The wrapper took the
+  prefix for its own encryption marker and pasted the text into the source of a
+  `python -c` call, which ran as the service user
+  - Affected are installations that store SMS unencrypted, which is the default.
+    With working encryption the stored text is a Fernet token the sender cannot
+    shape
+  - The text now reaches the decryption step through stdin
+- **A sender can no longer add fields to the Telegram request.** An `&` in the
+  text cut the message off, and what followed was sent as further form fields,
+  for example `chat_id`. The text is now URL-encoded as a single field
+- **SMS text is sent as plain text, not as HTML.** A sender could hide a link
+  behind harmless text. Telegram also refuses a message with a stray `<`, and the
+  wrapper logged that refusal as sent
+- **SMS text no longer appears in the process list** while it is forwarded
+
+### Fixed
+
+- **`+`, `%` and `&` arrive as written.** The missing encoding also turned the
+  `+` of the sender number into a space
+- **Messages of the poller no longer end up inside a forwarded SMS.** During
+  decryption, warnings and SMS text shared one output. Warnings now go to the
+  service log
+
+### Migration Notes
+
+- Update the checkout that `/usr/local/bin/netgear-sms-poller` links to. The next
+  timer run uses the new wrapper; no configuration change and no restart needed
+- To look for past attempts, search the archive for texts that begin with `ENC:`
+  without being Fernet tokens. No output means none was archived. Code that did
+  run could have altered the archive, so this is an indication, not proof:
+  ```bash
+  grep -h '"content": "ENC:' /var/lib/netgear-sms-gateway/sms-inbox-*.json | grep -v 'ENC:gAAAAA'
+  ```
+- HTML tags in `TELEGRAM_PREFIX` are now shown literally
+- Checked with the new tests in `tests/`, which run the real wrapper and `curl`
+  against a local server on Python 3.10 and 3.12. No run against a real modem or
+  the Telegram API took place for this release
+
 ## [1.3.6] - 2026-12-19: A fresh install no longer pulls in a vulnerable aiohttp
 
 A dependency scan on 2026-12-19 flagged the declared floor `aiohttp>=3.9.0` as

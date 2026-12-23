@@ -95,6 +95,13 @@ The service includes security hardening:
 
 ## Security Changelog
 
+### v1.3.7 (2026-12-24)
+
+- An SMS beginning with `ENC:` could run Python code as the service user
+  (v1.2.1 to v1.3.6, installations without encryption)
+- An SMS containing `&` could add fields such as `chat_id` to the Telegram
+  request (all versions up to v1.3.6)
+
 ### v1.2.0 (2026-01-22, released as the `v1.2.1` tag)
 
 - Optional Fernet encryption for stored SMS bodies (`SMS_ENCRYPTION_ENABLED`)
