@@ -76,7 +76,7 @@ http://192.168.0.201
 - `alertEnabled` (bool): ⚠️ CRITICAL - Must be `true` for SMS reception!
 - `msgCount` (int): Total SMS in inbox
 - `unreadMsgs` (int): Count of unread SMS
-- `msgs` (array): Array of SMS message objects
+- `msgs` (array): Array of SMS message objects, followed by an empty object `{}`. An empty inbox is `[{}]`. Without a login the modem answers HTTP 200 with `userRole: "Guest"` and leaves `msgs` out
 
 **SMS Message Object Fields**:
 - `id` (string): Unique SMS ID (incrementing, as string!)
@@ -101,7 +101,7 @@ session.password=<ADMIN_PASSWORD>
 token=<SECURITY_TOKEN>
 ```
 
-**Response**: HTTP 200/204/302 (success), creates `sessionId` cookie
+**Response**: HTTP 200/204/302 (success), creates `sessionId` cookie. A wrong password returns HTTP 400
 
 **Cookie**: `sessionId=<SESSION_ID>`
 
@@ -218,7 +218,8 @@ class SMSPollerState:
     last_check: float               # Unix timestamp of last check
     total_sms_received: int         # Total count of SMS received
     last_sms_timestamp: float       # Unix timestamp of last SMS
-    latest_sms: dict[str, str]      # Latest SMS for Telegram forwarding
+    latest_sms: dict[str, str]      # Latest SMS
+    pending_sms: list[dict]         # SMS Telegram has not accepted yet, oldest first
     processed_hashes: list[str]     # SHA256 hashes for deduplication
 ```
 
@@ -238,6 +239,8 @@ class SMSPollerState:
   "processed_hashes": ["a1b2c3d4e5f6g7h8", "i9j0k1l2m3n4o5p6"]
 }
 ```
+
+**Waiting SMS**: an entry of `pending_sms` has the fields `hash`, `number`, `time` and `content`. The wrapper removes it after Telegram answered with 2xx. The list is bounded to 500 entries, texts over 3500 characters are shortened.
 
 **New fields (v1.1.0)**:
 - `max_sms_id_seen`: Detects ID resets after modem reboot
@@ -286,7 +289,7 @@ class SMSPollerState:
 | Exit Code | Name | Description | Action |
 |-----------|------|-------------|--------|
 | 0 | NO_NEW_SMS | No new SMS received | Log info, no alert |
-| 1 | ERROR | Authentication failed, API error | Log error, send Telegram alert |
+| 1 | ERROR | Authentication failed, API error, corrupt state file | Log error, send Telegram alert after `SMS_FAILURE_THRESHOLD` failures |
 | 2 | NEW_SMS_FORWARDED | New SMS received and processed | Forward via Telegram |
 | 130 | SIGINT | Interrupted by user (Ctrl+C) | Log warning, graceful shutdown |
 
@@ -296,25 +299,22 @@ Handles Python exit codes:
 
 ```bash
 case $sms_exit in
-    0)  # No new SMS
-        log_info "No new SMS received"
-        return 0
+    0 | 2)  # No new SMS / new SMS
+        # Send every SMS in pending_sms, remove what Telegram accepted.
+        # Exit 1 if an SMS is still waiting, else 0.
+        forward_pending_sms
         ;;
 
     1)  # Error
-        log_error "SMS poller failed"
-        send_telegram_alert "❌ SMS Poller Error"
+        # Count the failure, alert at SMS_FAILURE_THRESHOLD
+        handle_failure "sms_poller_error" "check failed"
         return 1
-        ;;
-
-    2)  # New SMS
-        # Read latest_sms from state file
-        # Send via Telegram
-        send_telegram_alert "📱 New SMS..."
-        return 0
         ;;
 esac
 ```
+
+Any other action (`health`, `status`, ...) returns the exit code of the Python
+script.
 
 ---
 
@@ -367,7 +367,7 @@ python netgear_sms_poller.py list
 
 **Implementation**: Via inline function in Bash wrapper
 
-**Default**: 5 minutes (RATE_LIMIT_SECONDS=300)
+**Default**: 5 minutes (RATE_LIMIT_SECONDS=300). Applies to failure alerts, not to forwarded SMS
 
 **Mechanism**:
 1. Check last alert timestamp from state file

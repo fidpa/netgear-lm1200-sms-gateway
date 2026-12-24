@@ -116,8 +116,8 @@ sms = SMSMessage(
 ### 3. Authentication Failed (Exit Code 1)
 
 **Symptoms**:
-- Service fails with "Login failed with HTTP 403"
-- Logs show authentication errors
+- Service fails with "Login failed with HTTP 400" (the answer of an LM1200 to a wrong password)
+- Or with "No SMS list in API response, login not effective"
 
 **Possible Causes**:
 
@@ -184,16 +184,14 @@ curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" 
 # 3. Bot has been started (send /start to bot first)
 ```
 
-**C) Rate Limiting Active**
+**C) Telegram Did Not Accept the SMS**
 ```bash
-# Check logs for rate limit messages
-journalctl -u netgear-sms-poller.service -n 50 | grep "rate limit"
+# How many SMS are waiting? They are sent again on every run.
+netgear-sms-poller status | grep Waiting
 
-# Rate limit default: 5 minutes
-# If multiple SMS arrive within 5min, only first triggers Telegram
-
-# Reset rate limit manually (if needed)
-rm /var/lib/netgear-sms-gateway/.last_alert_*
+# The log names the reason: "Telegram not reachable" or the HTTP status
+# 400 = chat not found or message refused, 401/404 = wrong bot token
+journalctl -u netgear-sms-poller.service -n 50 | grep -i telegram
 ```
 
 ---
@@ -280,6 +278,26 @@ sudo nano /etc/systemd/system/netgear-sms-poller.service
 
 sudo systemctl daemon-reload
 sudo systemctl restart netgear-sms-poller.service
+```
+
+---
+
+### 8. State File Corrupt
+
+**Symptoms**:
+- `health` prints `DOWN: State file corrupt (...)` and exits 2
+- Logs show "State file ... is corrupt", `check` exits 1 and no SMS are forwarded
+
+**Root Cause**:
+The poller cannot tell which SMS were already processed. It stops and leaves
+the file unchanged instead of treating the whole inbox as new.
+
+**Solution**:
+Restore `sms-poller-state.json` from a backup. Without a backup, reset the state.
+All SMS still in the modem inbox then count as new once:
+```bash
+cd /path/to/repo/src
+../venv/bin/python netgear_sms_poller.py reset
 ```
 
 ---

@@ -54,13 +54,8 @@ unset _version_file _c
 readonly PYTHON_SCRIPT="${SCRIPT_DIR}/netgear_sms_poller.py"
 readonly PYTHON_VENV="${SCRIPT_DIR}/../venv/bin/python"
 
-# State directory (configurable via environment)
-readonly STATE_DIR="${SMS_STATE_DIR:-/var/lib/netgear-sms-gateway}"
-readonly STATE_FILE="${STATE_DIR}/sms-poller-state.json"
-
-# Consecutive failure tracking
-readonly FAILURE_COUNT_FILE="${STATE_DIR}/failure_count"
-readonly FAILURE_THRESHOLD="${SMS_FAILURE_THRESHOLD:-3}"
+# "check" (default) polls and forwards. Any other action goes to the Python script.
+readonly ACTION="${1:-check}"
 
 # ============================================================================
 # Inline Logging Functions (replaces logging.sh dependency)
@@ -75,12 +70,43 @@ log_success() { echo "[OK] $*"; }
 # Inline Telegram Alert Function (replaces alerts.sh dependency)
 # ============================================================================
 
+telegram_configured() {
+    [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]]
+}
+
+# Returns 0 if Telegram accepted the message, 2 if it refused this message
+# (HTTP 400) and 1 for everything else (no connection, wrong token, rate limit).
+telegram_send() {
+    local text="${TELEGRAM_PREFIX:-[SMS Gateway]} $1"
+    local http_code
+
+    # The SMS sender controls this text. --data-urlencode keeps it a single form
+    # field; sent raw, "&chat_id=..." would add a field of the sender's choice.
+    # Text and token go through stdin and --config, because every local user can
+    # read process arguments.
+    # No parse_mode: Telegram would treat the text as markup and refuse a stray "<".
+    http_code=$(printf '%s' "$text" | curl --silent --show-error \
+        --connect-timeout 10 --max-time 20 \
+        --output /dev/null --write-out '%{http_code}' \
+        --config <(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN") \
+        --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+        --data-urlencode "text@-") || http_code="000"
+
+    case $http_code in
+        2??) return 0 ;;
+        000) log_warning "Telegram not reachable" ;;
+        *) log_warning "Telegram refused the message (HTTP ${http_code})" ;;
+    esac
+    [[ "$http_code" == "400" ]] && return 2
+    return 1
+}
+
 send_telegram_alert() {
     local alert_type="$1"
     local message="$2"
 
     # Skip if Telegram not configured
-    if [[ -z "${TELEGRAM_BOT_TOKEN:-}" || -z "${TELEGRAM_CHAT_ID:-}" ]]; then
+    if ! telegram_configured; then
         log_info "Telegram not configured (skipping alert)"
         return 0
     fi
@@ -101,19 +127,7 @@ send_telegram_alert() {
         fi
     fi
 
-    # Send via Telegram Bot API
-    local telegram_url="https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage"
-    local telegram_prefix="${TELEGRAM_PREFIX:-[SMS Gateway]}"
-    local full_message="${telegram_prefix} ${message}"
-
-    # The SMS sender controls this text. --data-urlencode keeps it a single form
-    # field; sent raw, "&chat_id=..." would add a field of the sender's choice.
-    # It goes through stdin, because every local user can read process arguments.
-    # No parse_mode: Telegram would treat the text as markup and refuse a stray "<".
-    if printf '%s' "$full_message" | curl -s -X POST "$telegram_url" \
-        --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
-        --data-urlencode "text@-" >/dev/null 2>&1; then
-
+    if telegram_send "$message"; then
         # Update rate limit timestamp
         echo "$(date +%s)" > "$rate_limit_file"
         log_info "Telegram alert sent [TYPE=${alert_type}]"
@@ -130,13 +144,15 @@ send_telegram_alert() {
 CONFIG_FILE="${CONFIG_FILE:-/etc/netgear-sms-gateway/config.env}"
 if [[ -f "$CONFIG_FILE" ]]; then
     if [[ -r "$CONFIG_FILE" ]]; then
+        # set -a: the Python script reads its settings from the environment. Under
+        # systemd they are there already, in a shell or cron job they are not.
+        set -a
         # shellcheck source=/dev/null
-        if source "$CONFIG_FILE"; then
-            log_info "Loaded configuration from ${CONFIG_FILE}"
-        else
+        if ! source "$CONFIG_FILE"; then
             log_error "Failed to parse config file: ${CONFIG_FILE}"
             exit 1
         fi
+        set +a
     else
         log_error "Config file not readable: ${CONFIG_FILE} (check permissions)"
         exit 1
@@ -145,18 +161,34 @@ else
     log_warning "Config file not found: ${CONFIG_FILE}"
 fi
 
-# Check if password is configured
-if [[ -z "${NETGEAR_ADMIN_PASSWORD:-}" ]]; then
+# Settings are read only now. systemd takes a trailing comment in config.env as
+# part of the value ("3  # Alert after ..."); sourcing the file above corrects that.
+readonly STATE_DIR="${SMS_STATE_DIR:-/var/lib/netgear-sms-gateway}"
+readonly STATE_FILE="${STATE_DIR}/sms-poller-state.json"
+readonly FAILURE_COUNT_FILE="${STATE_DIR}/failure_count"
+
+FAILURE_THRESHOLD="${SMS_FAILURE_THRESHOLD:-3}"
+if [[ ! "$FAILURE_THRESHOLD" =~ ^[1-9][0-9]*$ ]]; then
+    log_warning "Invalid SMS_FAILURE_THRESHOLD='${FAILURE_THRESHOLD}', using 3"
+    FAILURE_THRESHOLD=3
+fi
+readonly FAILURE_THRESHOLD
+
+# Export environment variables for Python
+export NETGEAR_ADMIN_PASSWORD="${NETGEAR_ADMIN_PASSWORD:-}"
+export NETGEAR_IP="${NETGEAR_IP:-192.168.0.201}"
+export SMS_STATE_DIR="${STATE_DIR}"
+
+# health, status, reset, list, generate-key, --help: output and exit code of the
+# Python script are passed on unchanged, so monitoring can rely on them.
+if [[ "$ACTION" != "check" ]]; then
+    exec "$PYTHON_VENV" "$PYTHON_SCRIPT" "$@"
+fi
+
+if [[ -z "$NETGEAR_ADMIN_PASSWORD" ]]; then
     log_error "NETGEAR_ADMIN_PASSWORD not set in ${CONFIG_FILE}"
     exit 1
 fi
-
-# Export password for Python script
-export NETGEAR_ADMIN_PASSWORD
-
-# Export other environment variables for Python
-export NETGEAR_IP="${NETGEAR_IP:-192.168.0.201}"
-export SMS_STATE_DIR="${STATE_DIR}"
 
 # ============================================================================
 # Signal Handlers
@@ -211,6 +243,102 @@ reset_failure_count() {
     fi
 }
 
+# Count a failed run and alert once the threshold is reached
+handle_failure() {
+    local alert_type="$1"
+    local reason="$2"
+    local failure_count
+    failure_count=$(increment_failure_count)
+    log_error "${reason} (${failure_count}/${FAILURE_THRESHOLD})"
+
+    if [[ "$failure_count" -ge "$FAILURE_THRESHOLD" ]]; then
+        send_telegram_alert "$alert_type" \
+            "❌ SMS Poller Error: ${reason}, see service log (${failure_count} consecutive failures)"
+    else
+        log_info "Below threshold (${failure_count}/${FAILURE_THRESHOLD}), no alert"
+    fi
+}
+
+# ============================================================================
+# SMS Forwarding
+# ============================================================================
+
+# Prints the plain text of a stored SMS
+decrypt_sms() {
+    # The SMS sender controls this text: it must never become part of the Python
+    # source. It goes through stdin, not through process arguments.
+    # The poller logs to stdout. Only the decrypted text may be printed there, so
+    # everything else is sent to stderr.
+    printf '%s' "$1" | "$PYTHON_VENV" -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+out, sys.stdout = sys.stdout, sys.stderr
+from netgear_sms_poller import decrypt_sms_content, get_encryption_key
+out.buffer.write(decrypt_sms_content(sys.stdin.buffer.read().decode(), get_encryption_key()).encode())
+' "$SCRIPT_DIR"
+}
+
+# Apply a jq filter to the state file (atomic: temp file + rename)
+update_state() {
+    local temp_file="${STATE_FILE}.wrapper.tmp"
+    jq --ascii-output "$@" "$STATE_FILE" > "$temp_file" && mv "$temp_file" "$STATE_FILE"
+}
+
+# Send every SMS in pending_sms, oldest first. An entry leaves the state file only
+# after Telegram accepted it, so whatever fails is tried again on the next run.
+# Returns 1 if an SMS is still waiting afterwards.
+forward_pending_sms() {
+    local pending
+    if ! pending=$(jq --compact-output '(.pending_sms // [])[]' "$STATE_FILE"); then
+        log_error "Failed to read waiting SMS from ${STATE_FILE}"
+        return 1
+    fi
+    [[ -n "$pending" ]] || return 0
+
+    if ! telegram_configured; then
+        log_info "Telegram not configured (SMS are only archived)"
+        update_state '.pending_sms = []'
+        return
+    fi
+
+    local entry sms_hash sms_number sms_time sms_content send_result result=0
+    while IFS= read -r entry; do
+        sms_hash=$(jq -r '.hash' <<< "$entry")
+        sms_number=$(jq -r '.number' <<< "$entry")
+        sms_time=$(jq -r '.time' <<< "$entry")
+        sms_content=$(jq -r '.content' <<< "$entry")
+
+        # Decrypt if encrypted (detected by ENC: prefix)
+        if [[ "$sms_content" == ENC:* ]] && ! sms_content=$(decrypt_sms "$sms_content"); then
+            log_error "Failed to decrypt SMS content"
+            result=1
+            continue
+        fi
+
+        telegram_send "📱 New SMS
+
+From: ${sms_number}
+Time: ${sms_time}
+
+${sms_content}"
+        send_result=$?
+
+        if [[ $send_result -eq 0 ]]; then
+            log_success "SMS forwarded via Telegram: From ${sms_number}"
+            if ! update_state --arg hash "$sms_hash" '.pending_sms |= map(select(.hash != $hash))'; then
+                log_error "Failed to update ${STATE_FILE}, this SMS will be sent again"
+                return 1
+            fi
+        else
+            result=1
+            # Refused: only this SMS is affected, go on. Otherwise the next would fail too.
+            [[ $send_result -eq 2 ]] || break
+        fi
+    done <<< "$pending"
+
+    return "$result"
+}
+
 # ============================================================================
 # Prerequisite Checks
 # ============================================================================
@@ -221,6 +349,16 @@ check_prerequisites() {
     # Check for jq (required for SMS JSON parsing)
     if ! command -v jq >/dev/null 2>&1; then
         missing_tools+=("jq")
+    fi
+
+    # The package that provides flock
+    if ! command -v flock >/dev/null 2>&1; then
+        missing_tools+=("util-linux")
+    fi
+
+    # curl is only needed for Telegram
+    if telegram_configured && ! command -v curl >/dev/null 2>&1; then
+        missing_tools+=("curl")
     fi
 
     if [[ ${#missing_tools[@]} -gt 0 ]]; then
@@ -249,6 +387,17 @@ main() {
 
     log_info "=== Netgear LM1200 SMS Poller Check (v${SCRIPT_VERSION}) ==="
 
+    # One run at a time: a manual run next to the timer would send SMS twice and
+    # overwrite the state of the other. The lock ends with the process.
+    if ! mkdir -p "$STATE_DIR" || ! exec 9> "${STATE_DIR}/.lock"; then
+        log_error "Cannot write to state directory: ${STATE_DIR}"
+        return 1
+    fi
+    if ! flock --nonblock 9; then
+        log_warning "Another run is still active, nothing to do"
+        return 0
+    fi
+
     # Run Python SMS poller
     # Python returns: 0=no_new_sms, 1=error, 2=new_sms_forwarded
     local sms_output
@@ -262,94 +411,27 @@ main() {
 
     # Handle exit codes from Python
     case $sms_exit in
-        0)
-            # No new SMS
+        0 | 2)
+            # 0 = no new SMS, 2 = new SMS. Both forward: an earlier run may have
+            # left SMS waiting.
+            if [[ $sms_exit -eq 2 ]]; then
+                log_success "New SMS received"
+            else
+                log_info "No new SMS received"
+            fi
+
+            if ! forward_pending_sms; then
+                handle_failure "sms_forward_error" "SMS not forwarded, will be tried again"
+                return 1
+            fi
             reset_failure_count
-            log_info "No new SMS received"
             return 0
             ;;
 
         1)
-            # Error (authentication failed, API error, etc.)
-            local failure_count
-            failure_count=$(increment_failure_count)
-            log_error "SMS poller failed (${failure_count}/${FAILURE_THRESHOLD})"
-
-            if [[ "$failure_count" -ge "$FAILURE_THRESHOLD" ]]; then
-                send_telegram_alert "sms_poller_error" \
-                    "❌ SMS Poller Error: API access failed (${failure_count} consecutive failures)"
-            else
-                log_info "Below threshold (${failure_count}/${FAILURE_THRESHOLD}), no alert"
-            fi
+            # Error (authentication failed, API error, corrupt state file, etc.)
+            handle_failure "sms_poller_error" "check failed"
             return 1
-            ;;
-
-        2)
-            # New SMS received - forward via Telegram
-            reset_failure_count
-            log_success "New SMS received, forwarding via Telegram"
-
-            # Read latest SMS from state file
-            if [[ ! -f "$STATE_FILE" ]]; then
-                log_error "State file not found: $STATE_FILE"
-                send_telegram_alert "sms_state_error" "❌ SMS received, but state file missing!"
-                return 1
-            fi
-
-            # Extract SMS details from state file
-            local sms_number sms_time sms_content
-            if ! sms_number=$(jq -r '.latest_sms.number // "Unknown"' "$STATE_FILE" 2>/dev/null); then
-                log_error "Failed to extract SMS number from state file"
-                return 1
-            fi
-
-            if ! sms_time=$(jq -r '.latest_sms.time // "Unknown"' "$STATE_FILE" 2>/dev/null); then
-                log_error "Failed to extract SMS time from state file"
-                return 1
-            fi
-
-            # Extract SMS content from state file
-            if ! sms_content=$(jq -r '.latest_sms.content // ""' "$STATE_FILE" 2>/dev/null); then
-                log_error "Failed to extract SMS content from state file"
-                return 1
-            fi
-
-            # Decrypt if encrypted (detected by ENC: prefix)
-            if [[ "$sms_content" == ENC:* ]]; then
-                log_info "Decrypting SMS content"
-                local decrypted
-                # The SMS sender controls this text: it must never become part of
-                # the Python source. Like above, it goes through stdin.
-                # The poller logs to stdout. Only the decrypted text may end up
-                # in $decrypted, so everything else is sent to stderr.
-                if ! decrypted=$(printf '%s' "$sms_content" | "$PYTHON_VENV" -c '
-import sys
-sys.path.insert(0, sys.argv[1])
-out, sys.stdout = sys.stdout, sys.stderr
-from netgear_sms_poller import decrypt_sms_content, get_encryption_key
-out.buffer.write(decrypt_sms_content(sys.stdin.buffer.read().decode(), get_encryption_key()).encode())
-' "$SCRIPT_DIR"); then
-                    log_error "Failed to decrypt SMS content"
-                    return 1
-                fi
-                sms_content="$decrypted"
-            fi
-
-            # Format Telegram message
-            # Use multiline format for better readability
-            local telegram_message
-            telegram_message="📱 New SMS
-
-From: ${sms_number}
-Time: ${sms_time}
-
-${sms_content}"
-
-            # Send via Telegram (rate-limited)
-            send_telegram_alert "new_sms" "$telegram_message"
-
-            log_success "SMS forwarded via Telegram: From ${sms_number}"
-            return 0
             ;;
 
         130)
@@ -360,16 +442,7 @@ ${sms_content}"
 
         *)
             # Unexpected exit code
-            local failure_count
-            failure_count=$(increment_failure_count)
-            log_error "Unexpected exit code: $sms_exit (${failure_count}/${FAILURE_THRESHOLD})"
-
-            if [[ "$failure_count" -ge "$FAILURE_THRESHOLD" ]]; then
-                send_telegram_alert "sms_unexpected_error" \
-                    "❌ SMS Poller: Unexpected error (Exit ${sms_exit}, ${failure_count} consecutive failures)"
-            else
-                log_info "Below threshold (${failure_count}/${FAILURE_THRESHOLD}), no alert"
-            fi
+            handle_failure "sms_unexpected_error" "unexpected exit code ${sms_exit}"
             return 1
             ;;
     esac

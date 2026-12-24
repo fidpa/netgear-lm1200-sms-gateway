@@ -223,15 +223,15 @@ cd src
    cat /var/lib/netgear-sms-gateway/sms-poller-state.json | jq .
    ```
 
-### Rate Limiting Test
+### Forwarding Test
 
 ```bash
 # Send 2 SMS within 5 minutes
-# Expected: Only FIRST SMS triggers Telegram (rate limit active)
-# Verify: BOTH SMS saved to JSON
+# Expected: BOTH SMS arrive in Telegram
+# Verify: BOTH SMS saved to JSON, none waiting
 
-# Check rate limit status
-journalctl -u netgear-sms-poller.service -n 50 | grep "rate limit"
+# Check the queue
+netgear-sms-poller status | grep Waiting
 ```
 
 ---
@@ -300,9 +300,9 @@ sudo systemctl daemon-reload
 sudo systemctl restart netgear-sms-poller.timer
 ```
 
-### Telegram Rate Limit
+### Telegram Alert Rate Limit
 
-**Default**: 5 minutes (RATE_LIMIT_SECONDS=300)
+**Default**: 5 minutes (RATE_LIMIT_SECONDS=300). Applies to failure alerts, not to forwarded SMS
 
 **Change**:
 ```bash
@@ -448,14 +448,14 @@ curl -v http://192.168.0.201/api/model.json
 **Problem**: SMS received, but no Telegram alert
 
 **Causes**:
-1. **Rate limit active**: Too many SMS within 5 minutes
+1. **Telegram did not accept it**: the SMS waits and is sent by the next run
 2. **Telegram not configured**: BOT_TOKEN or CHAT_ID empty
 3. **Wrong Chat ID**: TELEGRAM_CHAT_ID incorrect
 
 **Fix**:
 ```bash
-# Check logs for rate limit
-journalctl -u netgear-sms-poller.service -n 50 | grep "rate limit"
+# Check logs for the reason
+journalctl -u netgear-sms-poller.service -n 50 | grep -i telegram
 
 # Check config
 grep "^TELEGRAM" /etc/netgear-sms-gateway/config.env

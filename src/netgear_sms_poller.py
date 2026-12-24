@@ -25,7 +25,7 @@ Features:
 
 Returns (check mode):
  - Exit code 0: No new SMS
- - Exit code 1: Error (authentication failed, API error)
+ - Exit code 1: Error (authentication failed, API error, corrupt state file)
  - Exit code 2: New SMS forwarded (triggers Telegram alert in wrapper)
  - Exit code 130: SIGINT (KeyboardInterrupt)
 
@@ -100,6 +100,10 @@ HTTP_TIMEOUT_SECONDS = 10  # API requests (login, SMS fetch)
 # Hash List Management (deduplication)
 HASH_LIST_MAX_SIZE = 1000    # Trigger cleanup when exceeded
 HASH_LIST_TRIM_SIZE = 500    # Keep most recent N hashes after cleanup
+
+# Telegram queue
+PENDING_MAX_SIZE = 500       # Oldest SMS leave the queue beyond this; the archive keeps them
+FORWARD_MAX_UNITS = 3500     # Telegram refuses messages over 4096; leaves room for prefix and sender
 
 # ============================================================================
 # Retry Logic Functions
@@ -321,6 +325,14 @@ def is_new_sms(sms: SMSMessage, state: 'SMSPollerState') -> bool:
 
     return True
 
+def shorten_for_forwarding(content: str) -> str:
+    """Shorten a text Telegram would refuse for its length. An emoji counts as two units, as in UTF-16."""
+    units = content.encode('utf-16-le')
+    if len(units) <= 2 * FORWARD_MAX_UNITS:
+        return content
+    shortened = units[:2 * FORWARD_MAX_UNITS].decode('utf-16-le', errors='ignore')
+    return f"{shortened}\n[shortened, the archive holds the full text]"
+
 @dataclass
 class SMSPollerState:
     """
@@ -332,7 +344,9 @@ class SMSPollerState:
         last_check: Unix timestamp of last check
         total_sms_received: Total count of SMS received
         last_sms_timestamp: Unix timestamp of last SMS received
-        latest_sms: Latest SMS for Telegram forwarding (dict format)
+        latest_sms: Latest SMS (dict format, shown by `status`)
+        pending_sms: SMS that Telegram has not accepted yet, oldest first. The
+            wrapper removes an entry, identified by its hash, once it is sent
         processed_hashes: List of content hashes for deduplication
     """
     last_processed_sms_id: int = 0
@@ -341,6 +355,7 @@ class SMSPollerState:
     total_sms_received: int = 0
     last_sms_timestamp: float = 0.0
     latest_sms: dict[str, str] = field(default_factory=dict)
+    pending_sms: list[dict[str, str]] = field(default_factory=list)
     processed_hashes: list[str] = field(default_factory=list)
 
     def update_with_new_sms(self, sms: SMSMessage, encryption_key: bytes | None) -> None:
@@ -363,12 +378,23 @@ class SMSPollerState:
         self.last_check = time.time()
         self.total_sms_received += 1
         self.last_sms_timestamp = time.time()
-        # Store latest SMS for Telegram forwarding (ENCRYPTED)
+        # Store latest SMS (ENCRYPTED)
         self.latest_sms = {
             "number": sms.number,
             "time": sms.time,
             "content": encrypt_sms_content(sms.content, encryption_key)
         }
+        # Queue it for Telegram (ENCRYPTED)
+        self.pending_sms.append({
+            "hash": sms_hash,
+            "number": sms.number,
+            "time": sms.time,
+            "content": encrypt_sms_content(shorten_for_forwarding(sms.content), encryption_key)
+        })
+        excess = len(self.pending_sms) - PENDING_MAX_SIZE
+        if excess > 0:
+            del self.pending_sms[:excess]
+            logger.error(f"Telegram queue is full, dropped the {excess} oldest SMS (the archive keeps them)")
 
     def mark_check(self) -> None:
         """Mark check timestamp (no new SMS)."""
@@ -390,6 +416,12 @@ def signal_handler(signum, frame):
 signal.signal(signal.SIGTERM, signal_handler)
 signal.signal(signal.SIGINT, signal_handler)
 
+def http_error(response: aiohttp.ClientResponse, message: str) -> aiohttp.ClientResponseError:
+    """Build an error that carries the status, so is_transient_error() can classify it."""
+    return aiohttp.ClientResponseError(
+        response.request_info, response.history, status=response.status, message=message
+    )
+
 async def get_api_data(session: aiohttp.ClientSession) -> dict:
     """
     Fetch data from /api/model.json endpoint.
@@ -401,7 +433,8 @@ async def get_api_data(session: aiohttp.ClientSession) -> dict:
         dict: JSON data from API
 
     Raises:
-        Exception: On HTTP error or invalid response
+        aiohttp.ClientResponseError: If the modem answers with anything but 200
+        json.JSONDecodeError: If the answer is not JSON
     """
     async with session.get(API_URL, allow_redirects=True, timeout=HTTP_TIMEOUT_SECONDS) as response:
         if response.status == 200:
@@ -409,7 +442,7 @@ async def get_api_data(session: aiohttp.ClientSession) -> dict:
             text = await response.text()
             return json.loads(text)
         else:
-            raise Exception(f"HTTP {response.status}: {await response.text()}")
+            raise http_error(response, f"API request failed with HTTP {response.status}")
 
 async def login(session: aiohttp.ClientSession) -> bool:
     """
@@ -442,10 +475,11 @@ async def login(session: aiohttp.ClientSession) -> bool:
 
     async with session.post(LOGIN_URL, data=login_data,
                            allow_redirects=False, timeout=HTTP_TIMEOUT_SECONDS) as response:
-        # Accept 200, 204 (No Content - success), or 302 (redirect)
+        # Accept 200, 204 (No Content - success), or 302 (redirect). A wrong password
+        # was measured as 400. fetch_sms_list() checks that the session is logged in.
         if response.status not in [200, 204, 302]:
             response_text = await response.text()
-            raise Exception(f"Login failed with HTTP {response.status}: {response_text[:200]}")
+            raise http_error(response, f"Login failed with HTTP {response.status}: {response_text[:200]}")
 
         return True
 
@@ -459,43 +493,45 @@ async def fetch_sms_list(session: aiohttp.ClientSession) -> list[SMSMessage]:
     Returns:
         list[SMSMessage]: List of SMS messages from modem
 
+    Raises:
+        Exception: If the response holds no message list. The modem answers a
+            session that is not logged in with HTTP 200 and leaves the list out;
+            that must not pass for an empty inbox.
+
     Notes:
         SMS data is in ['sms']['msgs'] from /api/model.json
-        Format: [{"id": "1", "sender": "+49...", "rxTime": "...", "text": "...", "read": false}, ...]
+        Format: [{"id": "1", "sender": "+49...", "rxTime": "...", "text": "...", "read": false}, ..., {}]
+        The list ends with an empty object, an empty inbox is [{}].
     """
-    try:
-        # Get authenticated API data
-        data = await get_api_data(session)
+    # Get authenticated API data
+    data = await get_api_data(session)
 
-        # Extract SMS list
-        sms_data = data.get('sms', {}).get('msgs', [])
+    # Extract SMS list
+    sms_data = data.get('sms', {}).get('msgs')
+    if sms_data is None:
+        role = data.get('session', {}).get('userRole', 'unknown')
+        raise Exception(f"No SMS list in API response, login not effective (userRole: {role})")
 
-        if not sms_data:
-            logger.info("No SMS in modem inbox")
-            return []
+    # Parse SMS messages
+    sms_list = []
+    for msg in sms_data:
+        if not msg:
+            continue  # The empty object that ends the list
+        try:
+            sms = SMSMessage(
+                id=int(msg.get('id', 0)),
+                number=msg.get('sender', ''),      # API uses 'sender', not 'number'
+                time=msg.get('rxTime', ''),        # API uses 'rxTime', not 'time'
+                content=msg.get('text', ''),       # API uses 'text', not 'content'
+                read=bool(msg.get('read', False))
+            )
+            sms_list.append(sms)
+        except (ValueError, TypeError) as e:
+            logger.warning(f"Failed to parse SMS message: {e}")
+            continue
 
-        # Parse SMS messages
-        sms_list = []
-        for msg in sms_data:
-            try:
-                sms = SMSMessage(
-                    id=int(msg.get('id', 0)),
-                    number=msg.get('sender', ''),      # API uses 'sender', not 'number'
-                    time=msg.get('rxTime', ''),        # API uses 'rxTime', not 'time'
-                    content=msg.get('text', ''),       # API uses 'text', not 'content'
-                    read=bool(msg.get('read', False))
-                )
-                sms_list.append(sms)
-            except (ValueError, TypeError) as e:
-                logger.warning(f"Failed to parse SMS message: {e}")
-                continue
-
-        logger.info(f"Found {len(sms_list)} SMS in modem inbox")
-        return sms_list
-
-    except KeyError as e:
-        logger.error(f"SMS data not found in API response: {e}")
-        return []
+    logger.info(f"Found {len(sms_list)} SMS in modem inbox")
+    return sms_list
 
 def save_sms_to_json(sms_list: list[SMSMessage], encryption_key: bytes | None) -> bool:
     """
@@ -529,8 +565,13 @@ def save_sms_to_json(sms_list: list[SMSMessage], encryption_key: bytes | None) -
         if sms_file.exists():
             try:
                 existing_sms = json.loads(sms_file.read_text())
-            except json.JSONDecodeError:
-                logger.warning(f"Corrupted SMS file {sms_file}, starting fresh")
+                if not isinstance(existing_sms, list) or not all(isinstance(m, dict) for m in existing_sms):
+                    raise ValueError("not a list of SMS")
+            except ValueError as e:  # includes JSONDecodeError and UnicodeDecodeError
+                # Keep the damaged file: it may still hold readable SMS
+                backup = sms_file.with_name(f"{sms_file.name}.corrupt-{datetime.now():%Y%m%dT%H%M%S}")
+                sms_file.rename(backup)
+                logger.error(f"SMS archive {sms_file} is corrupt ({e}). Kept as {backup.name}, starting a new archive")
                 existing_sms = []
 
         # Convert SMSMessage to dict + encrypt content
@@ -562,6 +603,9 @@ def save_sms_to_json(sms_list: list[SMSMessage], encryption_key: bytes | None) -
         logger.error(f"Failed to save SMS to JSON: {e}")
         return False
 
+class StateFileError(Exception):
+    """The state file exists, but its content is not a usable state."""
+
 def load_state() -> SMSPollerState:
     """
     Load SMS poller state from JSON file.
@@ -569,8 +613,13 @@ def load_state() -> SMSPollerState:
     Returns:
         SMSPollerState: Loaded state or default if file doesn't exist
 
+    Raises:
+        StateFileError: If the file is corrupted. An empty default state would
+            make every SMS in the inbox count as new, and the next save would
+            overwrite the damaged file.
+        OSError: If the file cannot be read
+
     Notes:
-        Falls back to default state if file doesn't exist or is corrupted.
         Ensures state directory exists.
     """
     # Ensure state directory exists
@@ -582,24 +631,34 @@ def load_state() -> SMSPollerState:
 
     try:
         data = json.loads(STATE_FILE.read_text())
+    except ValueError as e:  # JSONDecodeError or UnicodeDecodeError
+        raise StateFileError(f"invalid JSON: {e}") from e
 
-        # Migration: Add new fields if missing (v1.0 -> v1.1)
-        if 'processed_hashes' not in data:
-            data['processed_hashes'] = []
-            logger.info("Migrated state: added processed_hashes field")
+    # Every version has written last_processed_sms_id, so its absence is damage, not an old format
+    if not isinstance(data, dict) or 'last_processed_sms_id' not in data:
+        raise StateFileError("not a poller state")
 
-        if 'max_sms_id_seen' not in data:
-            # Initialize with current last_processed_sms_id
-            data['max_sms_id_seen'] = data.get('last_processed_sms_id', 0)
-            logger.info("Migrated state: added max_sms_id_seen field")
+    # Migration: Add new fields if missing (v1.0 -> v1.1)
+    if 'processed_hashes' not in data:
+        data['processed_hashes'] = []
+        logger.info("Migrated state: added processed_hashes field")
 
-        # Convert dict to dataclass (handles missing fields gracefully)
-        state = SMSPollerState(**{k: v for k, v in data.items() if k in SMSPollerState.__dataclass_fields__})
-        logger.debug(f"Loaded state: last_processed_sms_id={state.last_processed_sms_id}, total={state.total_sms_received}")
-        return state
-    except (json.JSONDecodeError, TypeError) as e:
-        logger.warning(f"Failed to load state file: {e}, using defaults")
-        return SMSPollerState()
+    if 'max_sms_id_seen' not in data:
+        # Initialize with current last_processed_sms_id
+        data['max_sms_id_seen'] = data['last_processed_sms_id']
+        logger.info("Migrated state: added max_sms_id_seen field")
+
+    # Convert dict to dataclass (handles missing fields gracefully)
+    state = SMSPollerState(**{k: v for k, v in data.items() if k in SMSPollerState.__dataclass_fields__})
+
+    # The defaults carry the expected types; JSON may hold a float field as an integer
+    for name, default in asdict(SMSPollerState()).items():
+        expected = (int, float) if isinstance(default, float) else type(default)
+        if not isinstance(getattr(state, name), expected):
+            raise StateFileError(f"field {name} has the wrong type")
+
+    logger.debug(f"Loaded state: last_processed_sms_id={state.last_processed_sms_id}, total={state.total_sms_received}")
+    return state
 
 def save_state(state: SMSPollerState) -> bool:
     """
@@ -738,10 +797,10 @@ async def poll_sms() -> int:
             if not save_sms_to_json(new_sms, encryption_key):
                 logger.warning("Failed to save SMS to JSON archive (non-critical)")
 
-            # Update state with latest SMS (for Telegram forwarding, encrypted)
-            # Process in order, update state with the LAST one
+            # Update state and queue every SMS for Telegram, in inbox order
             for sms in new_sms:
-                logger.info(f"  SMS #{sms.id} from {sms.number}: {sms.content[:50]}...")
+                # Never log the text: it holds one-time codes, and the journal is not encrypted
+                logger.info(f"  SMS #{sms.id} from {sms.number} ({len(sms.content)} characters)")
                 state.update_with_new_sms(sms, encryption_key)
 
             # Save updated state
@@ -754,6 +813,9 @@ async def poll_sms() -> int:
             # Exit code 2 signals "new SMS" to Bash wrapper
             return 2
 
+    except aiohttp.ClientResponseError as e:
+        logger.error(e.message)
+        return 1
     except aiohttp.ClientError as e:
         logger.error(f"Network error: {e}")
         return 1
@@ -769,7 +831,7 @@ def show_status() -> int:
     Display current SMS poller state.
 
     Returns:
-        Exit code: Always 0
+        Exit code: 0 (a corrupt state file raises StateFileError, main() returns 1)
     """
     state = load_state()
 
@@ -777,6 +839,7 @@ def show_status() -> int:
     print(f"{'='*40}")
     print(f"Last Processed SMS ID: {state.last_processed_sms_id}")
     print(f"Total SMS Received: {state.total_sms_received}")
+    print(f"Waiting for Telegram: {len(state.pending_sms)}")
 
     if state.last_check > 0:
         last_check_str = datetime.fromtimestamp(state.last_check).strftime('%Y-%m-%d %H:%M:%S')
@@ -981,6 +1044,12 @@ Examples:
     except KeyboardInterrupt:
         logger.warning("\nInterrupted by user")
         return 130
+    except StateFileError as e:
+        logger.error(
+            f"State file {STATE_FILE} is corrupt ({e}). It was left unchanged. "
+            "Restore it from a backup or run 'reset', after which all SMS in the inbox count as new."
+        )
+        return 1
     except Exception as e:
         logger.exception(f"FATAL: Unexpected error: {e}")
         return 1

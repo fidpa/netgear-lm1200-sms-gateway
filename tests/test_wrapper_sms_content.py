@@ -15,43 +15,12 @@ import shlex
 import shutil
 import subprocess
 import sys
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import parse_qsl
 
 import pytest
+from conftest import install_curl, write_executable
 
 SRC = Path(__file__).resolve().parent.parent / "src"
-
-
-def write_executable(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
-    path.chmod(0o755)
-
-
-@pytest.fixture
-def telegram():
-    """Local stand-in for the Telegram API; collects the form fields of every request."""
-    requests = []
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self):
-            body = self.rfile.read(int(self.headers["Content-Length"])).decode()
-            requests.append(parse_qsl(body, keep_blank_values=True))
-            self.send_response(200)
-            self.end_headers()
-
-        def log_message(self, *args):
-            pass
-
-    server = HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    server.requests = requests
-    yield server
-    server.shutdown()
-    server.server_close()
 
 
 @pytest.fixture
@@ -63,7 +32,7 @@ def forward(tmp_path, telegram):
         shutil.copytree(SRC, app / "src", ignore=shutil.ignore_patterns("__pycache__"))
         state_dir = tmp_path / "state"
         state_dir.mkdir()
-        state = {"latest_sms": {"number": "+491", "time": "now", "content": content}}
+        state = {"pending_sms": [{"hash": "1", "number": "+491", "time": "now", "content": content}]}
         (state_dir / "sms-poller-state.json").write_text(json.dumps(state))
 
         # Exit code 2 = "new SMS"; every other call reaches the real interpreter.
@@ -74,14 +43,7 @@ def forward(tmp_path, telegram):
             f"printf '%s\\n' \"$@\" >> {shlex.quote(str(tmp_path / 'python_args'))}\n"
             f'exec {shlex.quote(sys.executable)} "$@"\n',
         )
-        # The real curl, pointed at the local server instead of Telegram.
-        local = f"http://127.0.0.1:{telegram.server_port}"
-        write_executable(
-            tmp_path / "bin/curl",
-            "#!/bin/bash\n"
-            f"printf '%s\\n' \"$@\" >> {shlex.quote(str(tmp_path / 'curl_args'))}\n"
-            f'exec {shlex.quote(shutil.which("curl"))} "${{@/#https:\\/\\/api.telegram.org/{local}}}"\n',
-        )
+        install_curl(tmp_path, telegram)
 
         env = {
             "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}",

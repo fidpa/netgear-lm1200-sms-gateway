@@ -4,8 +4,8 @@
 
 | Version   | Supported          |
 |-----------|--------------------|
-| 1.3.x     | :white_check_mark: |
-| <= 1.2.x  | :x:                |
+| 1.4.x     | :white_check_mark: |
+| <= 1.3.x  | :x:                |
 
 Fixes go into the current minor release line. Older versions are not patched;
 [docs/UPGRADE_GUIDE.md](docs/UPGRADE_GUIDE.md) covers the state-file migration
@@ -68,7 +68,7 @@ The service includes security hardening:
 - Keep Telegram Bot Token secret (never log or expose)
 - Use dedicated bot for SMS forwarding (not shared with other services)
 - Verify Chat ID to prevent unauthorized access
-- Consider rate limiting in config (`RATE_LIMIT_SECONDS=300`)
+- `RATE_LIMIT_SECONDS` limits failure alerts, not forwarded SMS
 
 ## Known Security Considerations
 
@@ -87,13 +87,18 @@ The service includes security hardening:
   `SMS_ENCRYPTION_ENABLED=true` turns on Fernet encryption (AES-128-CBC plus
   HMAC-SHA256), available since 1.2.0 and off by default. See
   [docs/ENCRYPTION.md](docs/ENCRYPTION.md)
-- Encryption covers the archive and the `latest_sms` field of the state file. It
+- Encryption covers the archive and the SMS texts in the state file. It
   does not cover the Telegram message: the wrapper decrypts before sending
 - The poller creates the state directory without an explicit mode, so its
   permissions follow the umask of whoever creates it, and `scripts/install.sh`
   sets the owner but not the mode. On a shared host, `chmod 700` it yourself
 
 ## Security Changelog
+
+### v1.4.0 (2026-12-24)
+
+- The service log no longer contains SMS text, the process list no longer the
+  Telegram bot token
 
 ### v1.3.7 (2026-12-24)
 

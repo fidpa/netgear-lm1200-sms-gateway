@@ -7,6 +7,93 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-24: An SMS waits until Telegram accepts it
+
+A review of the code found several ways to lose an SMS or a warning without a
+trace. An SMS that Telegram refused counted as sent, a damaged state file counted
+as empty, and with the shipped configuration the alert after repeated failures
+never went out.
+
+### Security
+
+- **The service log no longer contains SMS text.** `check` wrote the first 50
+  characters of every new SMS to the journal, also with encryption enabled. The
+  log now names ID, sender and length. Older journal entries keep the text until
+  they are rotated out
+- **The Telegram bot token no longer appears in the process list** while a message
+  is sent
+
+### Fixed
+
+- **No SMS gets lost on the way to Telegram.** Every new SMS now waits in the state
+  file (`pending_sms`) until Telegram accepted it, and the next run repeats a
+  failed attempt. Three cases used to lose an SMS, apart from the JSON archive:
+  - Several SMS in one polling cycle: only the last one was sent
+  - Two cycles with new SMS within `RATE_LIMIT_SECONDS`: the second was skipped.
+    The limit now applies to failure alerts only
+  - Telegram answered with an error: the wrapper only noticed when the connection
+    itself failed
+- **A hanging connection to Telegram ends after 20 seconds** instead of blocking the
+  run until systemd stops it
+- **Two runs at the same time no longer interfere.** A manual run next to the timer
+  could overwrite the state file. The second run now ends without doing anything
+
+- **The Telegram alert after repeated failures is sent.** With the shipped
+  `config.example.env` it never was: systemd took the comment behind
+  `SMS_FAILURE_THRESHOLD=3` as part of the value, and the comparison failed. The
+  wrapper now reads its settings after loading `config.env`, so existing files
+  work unchanged, and replaces an invalid threshold by 3 with a warning
+- **`netgear-sms-poller health` runs the health check.** The wrapper ignored its
+  argument and polled the modem instead. `status`, `list`, `reset` and
+  `generate-key` work the same way now
+- **A corrupt state file is reported instead of being replaced by an empty state.**
+  Until now every SMS in the inbox counted as new on the next poll, and the
+  damaged file was overwritten
+  - `health` prints `DOWN: State file corrupt` and exits 2, as documented
+  - `check` exits 1 without contacting the modem and leaves the file unchanged.
+    No SMS are forwarded until the file is restored or `reset` is run, see
+    [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
+  - `status` exits 1 instead of showing zeros
+- **A corrupt monthly archive is kept.** It was overwritten with the next SMS. It
+  is now renamed to `sms-inbox-YYYY-MM.json.corrupt-<timestamp>`, and a new
+  archive starts
+- **HTTP 503 and 429 from the modem are retried**, as documented. The error did
+  not carry the status, so every HTTP error counted as permanent
+- **A login without effect is an error, not an empty inbox.** The modem answers a
+  session that is not logged in with HTTP 200 and no message list. `check` now
+  exits 1 and leaves the time of the last check alone, so `health` turns DEGRADED
+  after `HEALTH_CHECK_STALE_THRESHOLD`
+- **No blank SMS on the first run.** The modem ends its message list with an empty
+  object, which counted as an SMS without sender or text and could take the place
+  of a real one in Telegram
+
+### Changed
+
+- The failure alert reads "check failed, see service log" instead of "API access
+  failed", because the modem is not always the cause
+- `check` exits 1 while an SMS is waiting for Telegram, and this counts towards
+  `SMS_FAILURE_THRESHOLD`
+- `status` shows how many SMS are waiting
+
+### Migration Notes
+
+- State files of older versions work unchanged. SMS that were lost before are not
+  sent again. After a downgrade, older versions drop the SMS still waiting
+- A first run or a run after `reset` now sends every SMS in the modem inbox to
+  Telegram, no longer only the last one
+- An SMS can arrive twice if a run is killed right after Telegram accepted it
+- Failure alerts may start to arrive that never did before, see above. The old
+  behavior is `SMS_FAILURE_THRESHOLD=999999`
+- `flock` (package `util-linux`) is now required and part of every common
+  distribution
+
+### Documentation
+
+- `README.md` claimed that `Environment=` in the unit file wins over `config.env`.
+  It is the other way round
+- An LM1200 answers a wrong password with HTTP 400, measured on one device.
+  [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) named 403
+
 ## [1.3.7] - 2026-12-24: An incoming SMS can no longer run code on the gateway host
 
 Anyone who knew the phone number of the SIM card could run Python code on the
@@ -474,7 +561,11 @@ copyright header replaced it on line 1. Fixed in `1.3.3`.
 - Troubleshooting guide
 - Setup documentation
 
-[Unreleased]: https://github.com/fidpa/netgear-lm1200-sms-gateway/compare/v1.3.4...HEAD
+[Unreleased]: https://github.com/fidpa/netgear-lm1200-sms-gateway/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/fidpa/netgear-lm1200-sms-gateway/compare/v1.3.7...v1.4.0
+[1.3.7]: https://github.com/fidpa/netgear-lm1200-sms-gateway/compare/v1.3.6...v1.3.7
+[1.3.6]: https://github.com/fidpa/netgear-lm1200-sms-gateway/compare/v1.3.5...v1.3.6
+[1.3.5]: https://github.com/fidpa/netgear-lm1200-sms-gateway/compare/v1.3.4...v1.3.5
 [1.3.4]: https://github.com/fidpa/netgear-lm1200-sms-gateway/compare/v1.3.3...v1.3.4
 [1.3.3]: https://github.com/fidpa/netgear-lm1200-sms-gateway/compare/v1.3.2...v1.3.3
 [1.3.2]: https://github.com/fidpa/netgear-lm1200-sms-gateway/compare/v1.3.1...v1.3.2

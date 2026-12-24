@@ -24,7 +24,8 @@
 - **JSON archive, one file per month**: `sms-inbox-YYYY-MM.json`, appended and
   written atomically through a temp file plus rename
 - **Optional Telegram forwarding**: sender, timestamp and body, prefixed with
-  `TELEGRAM_PREFIX`
+  `TELEGRAM_PREFIX`. Every SMS waits in the state file until Telegram accepts it;
+  a failed attempt is repeated on the next run
 - **Retry with exponential backoff**: only for transient failures (connection
   refused, timeout, HTTP 503 and 429); authentication failures and JSON decode
   errors fail on the first attempt
@@ -41,15 +42,13 @@
 > [!IMPORTANT]
 > **Known limitations**, all of them reproducible from the code:
 >
-> - **Telegram carries one SMS per polling cycle.** The state file keeps a
->   single `latest_sms` field, and the wrapper forwards that one. If three
->   messages arrive inside the same five-minute window, the JSON archive holds
->   all three and Telegram shows the last of them.
-> - **The rate limit can drop a forward.** `RATE_LIMIT_SECONDS` (300 by
->   default) applies per alert type, and the SMS forward uses the type
->   `new_sms`. Two cycles in a row with new mail means the second forward is
->   skipped with a log line, while the archive stays complete. Lower the value
->   if delivery matters more than quiet.
+> - **A forwarded SMS can arrive twice.** An SMS leaves the queue after Telegram
+>   accepted it. If the run is killed between the two steps, or the answer of
+>   Telegram gets lost, the next run sends the SMS again.
+> - **The queue holds 500 SMS.** Beyond that the oldest leave it with an error in
+>   the log, and only the JSON archive has them.
+> - **A failed forward waits for the next successful poll.** While the modem does
+>   not answer, waiting SMS are not sent either.
 > - **The modem session runs over plain HTTP.** The LM1200 web UI has no TLS,
 >   so `NETGEAR_ADMIN_PASSWORD` crosses the LAN in a form POST. The trust
 >   anchor is the local network, not the transport.
@@ -192,6 +191,10 @@ Examples:
   netgear_sms_poller.py list                   # List all SMS in modem inbox
 ```
 
+The installed command `netgear-sms-poller` takes the same actions and loads
+`config.env` first: `check`, the default, also forwards to Telegram, every other
+action returns the output and exit code of the Python script.
+
 `generate-key` and `health` are not in the argparse epilog, but they are valid
 choices. Exit codes of `check`, which the wrapper reads: 0 no new SMS, 1 error,
 2 new SMS forwarded, 130 interrupted. The unit declares
@@ -211,7 +214,7 @@ same default.
 | `TELEGRAM_BOT_TOKEN` | Optional | Bot token. Empty disables forwarding and every alert |
 | `TELEGRAM_CHAT_ID` | Optional | Target chat. Empty disables forwarding |
 | `TELEGRAM_PREFIX` | Optional | Prefix on every message. Default `[SMS Gateway]` |
-| `RATE_LIMIT_SECONDS` | Optional | Minimum gap per alert type, including SMS forwards. Default `300` |
+| `RATE_LIMIT_SECONDS` | Optional | Minimum gap between two failure alerts of the same type. SMS are not limited. Default `300` |
 | `LOG_LEVEL` | Optional | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`. Default `INFO`; an unknown value logs a warning and falls back to `INFO` |
 | `SMS_ENCRYPTION_ENABLED` | Optional | Encrypt stored bodies. Default `false` |
 | `SMS_ENCRYPTION_KEY_FILE` | Optional | Fernet key file. Default `/etc/netgear-sms-gateway/.encryption.key`; `SMS_ENCRYPTION_KEY` is the fallback |
@@ -223,10 +226,13 @@ same default.
 | `HEALTH_CHECK_STALE_THRESHOLD` | Optional | Age of `last_check` in seconds that makes `health` report DEGRADED. Default `1800` |
 | `HEALTH_CHECK_PING_MODEM` | Optional | Let `health` open an HTTP connection to the modem. Default `false` |
 
-The unit file sets `SMS_RETRY_MAX_ATTEMPTS`, `SMS_RETRY_INITIAL_DELAY` and
-`SMS_FAILURE_THRESHOLD` through `Environment=`, which wins over
-`EnvironmentFile=`. Change those three in
-`/etc/systemd/system/netgear-sms-poller.service`, not in `config.env`.
+The unit file also sets `SMS_RETRY_MAX_ATTEMPTS`, `SMS_RETRY_INITIAL_DELAY` and
+`SMS_FAILURE_THRESHOLD` through `Environment=`. Those values only apply when
+`config.env` does not set the variable: `EnvironmentFile=` wins over
+`Environment=`.
+
+Write comments in `config.env` on their own line. systemd takes a comment behind
+a value as part of the value.
 
 ### Encryption
 
@@ -238,7 +244,7 @@ plaintext.
 ./src/netgear_sms_poller.py generate-key
 ```
 
-The key protects the archive and the `latest_sms` field in the state file. It
+The key protects the archive and the SMS texts in the state file. It
 does not protect the message on the way to Telegram: the wrapper decrypts
 before sending. [docs/ENCRYPTION.md](docs/ENCRYPTION.md) has key rotation and
 the read path for old files.
@@ -286,8 +292,8 @@ Good for:
 
 Not recommended for:
 
-- **Anything that must not miss a message.** The rate limit and the
-  one-per-cycle forward are documented above; the JSON archive is the complete
+- **Anything that must not miss a message.** The limits of the forwarding
+  are documented above; the JSON archive is the complete
   record, Telegram is the notification
 - **Multi-user or multi-tenant setups.** One chat ID, one modem, one state file
 - **Time-critical delivery.** A five-minute timer means an average delay of two

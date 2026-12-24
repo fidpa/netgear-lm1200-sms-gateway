@@ -16,6 +16,9 @@ The SMS gateway provides a `health` CLI mode for monitoring integration.
 echo $?  # Check exit code
 ```
 
+Run it as the service user or as root: `config.env` is readable only by its
+owner, and the wrapper exits 1 if it cannot read the file.
+
 Output examples:
 ```
 HEALTHY: Last check 45s ago, 127 SMS received
