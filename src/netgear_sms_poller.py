@@ -483,6 +483,23 @@ async def login(session: aiohttp.ClientSession) -> bool:
 
         return True
 
+def clean_text(value: Any) -> str:
+    """
+    Make a text field of the modem safe to hash, store and send.
+
+    JSON can carry half of a surrogate pair (an emoji cut in two), which has no
+    UTF-8 form: one such SMS would abort every run until it is deleted from the
+    modem. Valid text stays as it is, and a value that is not a string is written
+    the way compute_sms_hash() has always hashed it, so no hash changes.
+
+    Args:
+        value: Field as the modem sent it
+
+    Returns:
+        The text, with U+FFFD for every lone surrogate
+    """
+    return str(value).encode('utf-16-le', 'surrogatepass').decode('utf-16-le', 'replace')
+
 async def fetch_sms_list(session: aiohttp.ClientSession) -> list[SMSMessage]:
     """
     Fetch SMS list from authenticated API.
@@ -520,9 +537,9 @@ async def fetch_sms_list(session: aiohttp.ClientSession) -> list[SMSMessage]:
         try:
             sms = SMSMessage(
                 id=int(msg.get('id', 0)),
-                number=msg.get('sender', ''),      # API uses 'sender', not 'number'
-                time=msg.get('rxTime', ''),        # API uses 'rxTime', not 'time'
-                content=msg.get('text', ''),       # API uses 'text', not 'content'
+                number=clean_text(msg.get('sender', '')),     # API uses 'sender', not 'number'
+                time=clean_text(msg.get('rxTime', '')),       # API uses 'rxTime', not 'time'
+                content=clean_text(msg.get('text') or ''),    # API uses 'text', not 'content'
                 read=bool(msg.get('read', False))
             )
             sms_list.append(sms)

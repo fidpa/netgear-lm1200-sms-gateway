@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-24: One broken SMS no longer stops the others
+
+Two ways in which a single SMS or an outage held up the rest were left after
+1.4.0. Both were reproduced against the stand-ins for modem and Telegram; whether
+an LM1200 delivers half an emoji is not known.
+
+### Fixed
+
+- **One broken SMS no longer stops the gateway.** An emoji cut in two (a lone
+  UTF-16 surrogate) in the text, sender or time, or a `null` text, made every run
+  fail until that SMS was deleted from the modem, and no other SMS got through.
+  The half emoji now arrives as `�`, a `null` text as an empty one. SMS that got
+  through before are not sent again; a `null` sender or time now reads `None`
+  instead of `null`
+- **Waiting SMS no longer wait for the modem.** An SMS that Telegram had not
+  accepted was only retried after a successful poll. It now goes out also when
+  the modem does not answer. The run still counts as failed. A damaged state file
+  still stops all forwarding and is left unchanged
+
+### Migration Notes
+
+- No setting changes, and SMS already forwarded are not sent again. There is no
+  switch back to the old behaviour
+- While the state file cannot be written, for example on a full disk, a waiting
+  SMS can now arrive again on every run: it goes to Telegram but cannot leave the
+  queue
+
 ## [1.4.0] - 2026-12-24: An SMS waits until Telegram accepts it
 
 A review of the code found several ways to lose an SMS or a warning without a

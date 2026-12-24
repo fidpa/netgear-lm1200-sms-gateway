@@ -298,11 +298,13 @@ class SMSPollerState:
 Handles Python exit codes:
 
 ```bash
+# Send every SMS in pending_sms, remove what Telegram accepted. This also
+# happens after a failed check, unless the state file is damaged.
+forward_pending_sms
+
 case $sms_exit in
     0 | 2)  # No new SMS / new SMS
-        # Send every SMS in pending_sms, remove what Telegram accepted.
         # Exit 1 if an SMS is still waiting, else 0.
-        forward_pending_sms
         ;;
 
     1)  # Error

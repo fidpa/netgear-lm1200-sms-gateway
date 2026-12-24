@@ -339,6 +339,12 @@ ${sms_content}"
     return "$result"
 }
 
+# The poller decides what a damaged state file is: "status" fails on one.
+# The output holds the latest SMS, which must print under any locale.
+state_is_usable() {
+    PYTHONIOENCODING=utf-8 "$PYTHON_VENV" "$PYTHON_SCRIPT" status >/dev/null 2>&1
+}
+
 # ============================================================================
 # Prerequisite Checks
 # ============================================================================
@@ -409,18 +415,27 @@ main() {
         log_info "Python: $line"
     done
 
+    # Before the exit code is judged: an SMS of an earlier run must not wait for the
+    # modem. A damaged state file may be why the check failed, it stays untouched.
+    # Without a state file nothing can be waiting.
+    local forward_ok=true
+    if [[ $sms_exit -ne 130 && -f "$STATE_FILE" ]]; then
+        if [[ $sms_exit -eq 0 || $sms_exit -eq 2 ]] || state_is_usable; then
+            forward_pending_sms || forward_ok=false
+        fi
+    fi
+
     # Handle exit codes from Python
     case $sms_exit in
         0 | 2)
-            # 0 = no new SMS, 2 = new SMS. Both forward: an earlier run may have
-            # left SMS waiting.
+            # 0 = no new SMS, 2 = new SMS
             if [[ $sms_exit -eq 2 ]]; then
                 log_success "New SMS received"
             else
                 log_info "No new SMS received"
             fi
 
-            if ! forward_pending_sms; then
+            if [[ "$forward_ok" != "true" ]]; then
                 handle_failure "sms_forward_error" "SMS not forwarded, will be tried again"
                 return 1
             fi

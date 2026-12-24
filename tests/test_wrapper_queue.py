@@ -4,6 +4,7 @@
 """Runs wrapper and poller together: every SMS reaches Telegram, also after a failed attempt."""
 
 import fcntl
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -146,6 +147,91 @@ def test_curl_arguments(wrapper, modem, tmp_path):
     assert "--max-time" in args
     assert "bot-token" not in args
     assert "bot-token/sendMessage" in (tmp_path / "curl_config").read_text()  # The token did arrive
+
+
+@pytest.mark.parametrize("field", ["text", "sender", "rxTime"])
+def test_half_an_emoji_does_not_block_the_inbox(wrapper, telegram, modem, state_file, field):
+    modem.inbox = [sms(1, "one") | {field: "halb \ud83d"}, sms(2, "two")]
+
+    assert wrapper().returncode == 0
+    assert "halb \ufffd" in dict(telegram.requests[0])["text"]
+    assert received(telegram)[-1] == "two"
+    assert waiting(state_file) == []
+    # Hash, archive and state file hold the same text
+    [archive] = state_file.parent.glob("sms-inbox-*.json")
+    hashes = [poller.compute_sms_hash_dict(message) for message in json.loads(archive.read_text())]
+    assert json.loads(state_file.read_text())["processed_hashes"] == hashes
+
+    assert wrapper().returncode == 0
+    assert len(telegram.requests) == 2
+
+
+def test_null_text_does_not_block_the_inbox(wrapper, telegram, modem, state_file):
+    modem.inbox = [sms(1, "one") | {"text": None}, sms(2, "two")]
+
+    assert wrapper().returncode == 0
+    first, second = [dict(request)["text"] for request in telegram.requests]
+    assert first.endswith("Time: 24/12/26 10:00:01\n\n")
+    assert second.endswith("two")
+    assert waiting(state_file) == []
+
+
+@pytest.mark.parametrize("change", [{}, {"sender": None}, {"rxTime": None}])
+def test_sms_that_got_through_before_keeps_its_hash(wrapper, telegram, modem, state_file, change):
+    """A new hash would send every SMS in the inbox again after an update."""
+    message = sms(1, "Code 📱 471199") | change
+    modem.inbox = [message]
+
+    assert wrapper().returncode == 0
+    hashed = f"{message['sender']}|{message['rxTime']}|{message['text']}"
+    assert json.loads(state_file.read_text())["processed_hashes"] == [hashlib.sha256(hashed.encode()).hexdigest()[:16]]
+    assert received(telegram) == ["Code 📱 471199"]
+
+
+def test_waiting_sms_does_not_wait_for_the_modem(wrapper, telegram, modem, state_file):
+    modem.inbox = [sms(1, "Код 471199")]
+    telegram.statuses = [500, 500]
+    wrapper()
+    failures = state_file.parent / "failure_count"
+
+    modem.get_statuses = [500]
+    assert wrapper().returncode == 1
+    assert waiting(state_file) == ["Код 471199"]
+    assert failures.read_text().strip() == "2"  # One run, one failure
+
+    modem.get_statuses = [500]
+    # The check of the state file prints this SMS, also where the locale cannot
+    result = wrapper(config="SMS_FAILURE_THRESHOLD=9\n", PYTHONIOENCODING="ascii")  # No alert in between
+    assert result.returncode == 1  # The modem still fails
+    assert received(telegram) == ["Код 471199"] * 3
+    assert waiting(state_file) == []
+    assert failures.read_text().strip() == "3"
+
+
+@pytest.mark.parametrize("damage", ["truncated", "not-a-state"])
+def test_damaged_state_file_is_not_touched(wrapper, telegram, modem, state_file, damage):
+    modem.inbox = [sms(1, "one")]
+    telegram.statuses = [500]
+    wrapper()
+    state = json.loads(state_file.read_text())
+    del state["last_processed_sms_id"]  # Valid JSON with a queue jq could still send
+    damaged = json.dumps(state).encode()
+    if damage == "truncated":
+        damaged = damaged[:-20]
+    state_file.write_bytes(damaged)
+
+    assert wrapper().returncode == 1
+    assert state_file.read_bytes() == damaged
+    assert len(telegram.requests) == 1
+
+
+def test_unreachable_modem_on_the_first_run(wrapper, modem, state_file):
+    modem.get_statuses = [500]
+
+    result = wrapper()
+    assert result.returncode == 1
+    assert "waiting SMS" not in result.stderr
+    assert not state_file.exists()
 
 
 def test_long_sms_is_shortened_only_for_telegram():

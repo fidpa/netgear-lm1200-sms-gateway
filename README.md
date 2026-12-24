@@ -47,8 +47,8 @@
 >   Telegram gets lost, the next run sends the SMS again.
 > - **The queue holds 500 SMS.** Beyond that the oldest leave it with an error in
 >   the log, and only the JSON archive has them.
-> - **A failed forward waits for the next successful poll.** While the modem does
->   not answer, waiting SMS are not sent either.
+> - **A damaged state file stops everything.** The waiting SMS are in that file,
+>   so neither new nor waiting SMS go out until it is restored or `reset`.
 > - **The modem session runs over plain HTTP.** The LM1200 web UI has no TLS,
 >   so `NETGEAR_ADMIN_PASSWORD` crosses the LAN in a form POST. The trust
 >   anchor is the local network, not the transport.
